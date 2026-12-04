@@ -1,58 +1,56 @@
 # Stream Cutter
 
-Turn a long stream VOD into a rough cut shaped like a YouTube gaming video. Drop in footage, name the project,
-click **Build rough cut**. There is nothing to configure: it decides the cut itself and tells you why.
-You add the memes, captions and sound effects.
+Turn stream VODs into two things: a **full video** and **3 to 5 Shorts**. Drop in footage, name the project, click
+**Build**. It decides the cut itself and tells you why. You add the memes, captions and sound effects.
+
+## Full video
+- **Opens with a hook:** a premise-first teaser (never over 12 s) of the best moment that makes sense on its own.
+- **Understandable without Part 1:** an optional "PART n" title card with a one-line recap (type your own, or the AI
+  director writes one from your opening minutes), then a short **setup clip** from your early footage where you
+  explain the goal or what happened last time. Set this under **Series & Shorts**.
+- **No long intros:** slow stretches before the first real moment are dropped. The setup clip covers the context.
+- **Cuts that make sense:** clips start and end on whole phrases, never mid-sentence. A clip that begins "and then..."
+  or "that was..." pulls in the sentence before it. Clips from one continuous scene are joined instead of jump-cut.
+  Cuts that still look risky are marked with a warning in the `_cuts.txt` review list. With the AI director on, a
+  continuity pass reads the finished sequence and adds lead-in where a cut is confusing.
+- Soft audio fades on every cut, volume leveled to about -14 LUFS, YouTube chapters (`_chapters.txt`).
+
+## Shorts (3 to 5 per project)
+- Vertical **1080 x 1920**, up to 59 s, blurred-fill or centre-crop layout.
+- **Picks:** funny interactions, unexpected moments, intense on-screen action, varied and never two from the same
+  minute. Put one week of VODs in one project to get that week's 3 to 5.
+- **Premise in the first second:** each Short starts on the setup right before the reaction, not earlier, and never
+  mid-sentence. Old setup is cut. With the AI director it also gets a premise caption on screen for the first 3 s.
+- **Satisfying end / clean loop:** it ends when the reaction has played out, with a short fade-out so the restart is
+  not jarring. A perfect loop depends on the content, so this is "loop-friendly", not guaranteed.
+- Each Short comes with a `.srt` subtitle file and a line in `shorts_plan.txt` (source time, opening line, hook
+  caption, title idea).
 
 ## How it decides
-It tracks three things across your footage and keeps the moments where they spike:
-- **Audio:** yelling, laughing, big reactions
-- **Visual:** sudden movement and screen changes (explosions, glitches, chaos); frozen screens count as dead air
-- **Speech:** reaction words, laughter and exclamations in what you actually say
+It tracks audio (yelling, laughing), video (sudden movement, screen changes; frozen screens are dead air) and speech
+(reaction words, laughter), balances them automatically, and tunes pacing from the footage. Length is automatic: an
+eventful stream gives a longer video. **Fine-tune** overrides it.
 
-Then it tunes everything from the footage itself: how much weight each signal gets (a signal with no real peaks
-is ignored), how much run-up and aftermath to keep (more for talk-heavy streams, less for action), how hard to
-trim dead stretches, and how picky to be. **Length is automatic**: an eventful stream gives a longer video, a
-quiet one a shorter video (never more than half the footage or 40 minutes unless you set "Max length").
-The panel on the right shows what it chose. **Fine-tune** is there if you want to override it.
-
-## Engagement structure
-- Clips start and end on sentence edges, never mid-sentence (needs speech reading)
-- Opens with a 10-second teaser of the best moment (cold open)
-- Optional trimming of dead stretches between peaks, soft audio fades on every cut, volume leveled to about
-  -14 LUFS (YouTube's usual target)
-- **AI director (optional, free):** a language model running **on your own PC** rates the candidate moments from
-  their transcripts, drops the weak ones, picks the teaser and writes chapter titles. No account, no API key, no
-  cost, and nothing leaves your computer.
-  - It uses **Ollama** (ollama.com), or llama.cpp's `llama-server`, or LM Studio, whichever is running. It finds
-    them by itself (Ollama on port 11434, llama.cpp on 8080, LM Studio on 1234).
-  - **Model choice is automatic**: an installed model of about 3 to 8 billion parameters. Embedding models are
-    skipped, and so are Ollama "cloud" models, because those run on Ollama's servers, not your PC. You can pick one
-    in Fine-tune.
-  - If Ollama is running but has no model, it asks before downloading a small one (about 2.5 GB, once).
-  - It needs speech reading, and it is slow on a CPU (minutes, not seconds). If anything goes wrong it carries on
-    with the automatic picks and tells you why.
-  - Optional: choose "Claude API" instead if you have your own key (paid). The key is stored in plain text in
-    `%LOCALAPPDATA%\StreamCutter\config.json`; empty the box and build to forget it.
-- **Chapters without any AI:** moments with a clearly reactive phrase get a free chapter title from your own words
-  (swearing masked); ordinary chatter is left unnamed.
+## AI director (optional, free)
+A model on your own PC (Ollama, llama.cpp's server, or LM Studio, found automatically) can rate moments from their
+transcripts, pick the teaser, write chapter titles, the recap line and Short hook captions, rank the Shorts, and
+check cut continuity. No account, no key, nothing leaves your computer. Embedding models and Ollama "cloud" models are
+never used. If Ollama has no model it asks before downloading a small one. It needs speech reading and is slow on a
+CPU. Any failure falls back to the automatic picks. Optional paid choice: your own Claude API key (stored in plain
+text in `%LOCALAPPDATA%\StreamCutter\config.json`).
 
 ## What it does not do
-- It sees loudness, screen change and keywords, not true meaning. A menu popping open can score like a gag, and
-  a quiet joke can be missed. Review `rough_cut_<date>_cuts.txt` and trim in your editor.
-- The reaction-word list is English. Other languages still get audio and visual tracking.
-- Memes, zooms, captions, music, titles and thumbnails are yours to add.
+- It sees loudness, screen change and keywords, not true meaning. Review `_cuts.txt` and `shorts_plan.txt`.
+- "Funny / unexpected / action" labels are estimates. Action is judged by on-screen change, not skill.
+- On-screen text needs a bold system font (Windows has one). Without it the title card and captions are skipped.
+- Keyword and continuity rules assume English speech-to-text output (capitalized, punctuated).
+- Memes, zooms, music, titles and thumbnails are yours to add.
 
 ## Get the app (no Python needed)
-1. Open the **Actions** tab on GitHub, pick the latest run of the branch you want.
-2. Two artifacts are built:
-   - `StreamCutter-speech-run<N>`: everything, including speech reading. Larger download.
-   - `StreamCutter-lite-run<N>`: audio and visual tracking only. Use this if the speech build is missing or fails.
-3. Unzip, run `StreamCutter.exe`. First launch downloads ffmpeg once (about 100 MB). The first time speech reading
-   runs it also downloads a speech model (about 150 MB for the default).
-
-Speech reading runs on the CPU, so the **first** scan of a long VOD is slow (the speech step dominates). Everything
-is saved per file, so later runs and slider changes are instant. Turn off "Read speech" for a quick pass.
+Open the **Actions** tab on GitHub, pick the latest run, download `StreamCutter-speech-run<N>` (everything) or
+`StreamCutter-lite-run<N>` (audio and visual only; use it if the speech build is missing). Unzip, run
+`StreamCutter.exe`. First launch downloads ffmpeg (about 100 MB); first speech use downloads a speech model
+(about 150 MB). Results are saved per file, so reruns and slider changes are instant.
 
 ## Run from source
 ```
@@ -61,20 +59,9 @@ pip install -r requirements-speech.txt   # optional, enables speech reading
 python main.py
 ```
 
-## Branches and versions
-Every push to any branch builds a Windows app, so old branches stay downloadable.
-```
-git checkout -b experiment-name        # try something new
-git push -u origin experiment-name     # builds its own .exe
-git tag v0.5.0 && git push --tags      # publish a release build
-```
-
-## Output (per project, in Videos\StreamCutter\<project>\output)
-- `rough_cut_<date>.mp4`            the cut (a new file every run, nothing overwritten)
-- `rough_cut_<date>.edl`            the same cuts as an edit list
-- `rough_cut_<date>_cuts.txt`       timestamps of every cut ([cold open] marks the teaser)
-- `rough_cut_<date>_chapters.txt`   YouTube chapters for the description (needs speech reading)
+## Output (Videos\StreamCutter\<project>\output)
+- `rough_cut_<date>.mp4`, `.edl`, `_cuts.txt`, `_chapters.txt`
+- `rough_cut_<date>_shorts\` with `short_01_<kind>.mp4`, `.srt`, and `shorts_plan.txt`
 
 ## Repo layout check
-After pushing, the **top level** of the repo on GitHub must show `.github`, `stream_cutter`, `main.py` and
-`requirements.txt` directly. If they sit inside another folder, the workflow will not appear in the Actions tab.
+After pushing, the **top level** of the repo must show `.github`, `stream_cutter`, `main.py` and `requirements.txt`.

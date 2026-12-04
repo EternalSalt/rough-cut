@@ -1,4 +1,4 @@
-"""Stream Cutter GUI: project name, drag-and-drop files, live progress and a live preview of what gets cut."""
+"""Stream Cutter GUI: drop footage in, it decides the cut. Shows what it tracks and why, with a Fine-tune window."""
 import json, os, queue, re, subprocess, threading, time
 from pathlib import Path
 import tkinter as tk
@@ -9,34 +9,50 @@ from . import __version__, engine as E
 
 BG, PANEL, FG, MUTED = "#14161b", "#1d2027", "#e8eaf0", "#8b90a0"
 ACCENT, OK, BAD, TROUGH = "#7c5cff", "#3ddc97", "#ff5c6c", "#262a34"
-CYAN, AMBER = "#4cc9f0", "#ffd166"
-KIND = {"a": OK, "v": CYAN, "av": AMBER}
+CYAN, PINK, AMBER = "#4cc9f0", "#ff7ad9", "#ffd166"
+KIND = {"a": OK, "v": CYAN, "s": PINK}                    # anything mixed is drawn amber
 SPIN = "◐◓◑◒"
-STAGES = ["Listen to audio", "Watch the video", "Pick moments", "Render clips", "Export"]
+AI_MODES = {"Off": "off", "Local AI (free)": "local", "Claude API (needs key)": "claude"}
+STAGES = ["Listen", "Watch", "Speech", "Pick", "Render", "Shorts", "Export"]
+ORANGE = "#ff9f43"
+LAYOUTS = {"Blur fill (shows everything)": "blur", "Center crop (fills the screen)": "crop"}
 
 
 class App:
     def __init__(s):
         s.root = r = TkinterDnD.Tk()
         r.title(f"Stream Cutter {__version__}")
-        r.geometry("1200x800")
-        r.minsize(1080, 720)
+        r.geometry("1200x860")
+        r.minsize(1080, 780)
         r.configure(bg=BG)
         s.q, s.cancel = queue.Queue(), threading.Event()
-        s.files, s.sig, s.durs, s.view = [], {}, {}, []
-        s.sl, s.scales = {}, []
-        s.pending, s.kept = None, None
+        s.files, s.sig, s.durs, s.view, s.notes = [], {}, {}, [], []
+        s.sl, s.scales, s.tune, s.ai_models, s.ai_model_cb = {}, [], None, [], None
+        s.pending, s.kept, s.hook, s.shorts, s.out_shorts, s.series = None, None, None, [], None, None
+        s.applying = False
         s.running = s.ready = False
         s.frac, s.t0, s.spin = 0.0, 0.0, 0
         s.out_video = s.out_folder = None
         s.stage_state = ["wait"] * len(STAGES)
-        s.v = dict(target=tk.DoubleVar(value=20), pre=tk.DoubleVar(value=4), post=tk.DoubleVar(value=3),
-                   balance=tk.DoubleVar(value=0.5), track=tk.IntVar(value=1),
-                   visual=tk.BooleanVar(value=True), gpu=tk.BooleanVar(value=False))
+        s.v = dict(manual=tk.BooleanVar(value=False), balance=tk.DoubleVar(value=0.5), select=tk.DoubleVar(value=0.35),
+                   breathe=tk.DoubleVar(value=3), tighten=tk.StringVar(value="Light"), maxmin=tk.IntVar(value=0),
+                   hook=tk.BooleanVar(value=True), normalize=tk.BooleanVar(value=True),
+                   visual=tk.BooleanVar(value=True), speech=tk.BooleanVar(value=True),
+                   speech_acc=tk.StringVar(value="Balanced"), ai=tk.StringVar(value="Local AI (free)"),
+                   ai_model=tk.StringVar(value="Auto"),
+                   track=tk.IntVar(value=1), gpu=tk.BooleanVar(value=False),
+                   shorts=tk.BooleanVar(value=True), shorts_layout=tk.StringVar(value="Blur fill (shows everything)"),
+                   shorts_hook=tk.BooleanVar(value=True), part=tk.IntVar(value=0), series_note=tk.StringVar(value=""),
+                   card=tk.BooleanVar(value=True), setup=tk.BooleanVar(value=True))
+        s.key_var = tk.StringVar(value=os.environ.get("ANTHROPIC_API_KEY") or E.load_config().get("anthropic_key", ""))
         s.theme()
         s.layout()
-        s.v["track"].trace_add("write", s.load_cached)
-        s.v["visual"].trace_add("write", s.load_cached)
+        for k in ("track", "visual", "speech", "speech_acc"):
+            s.v[k].trace_add("write", s.load_cached)
+        for k in ("manual", "maxmin", "hook", "shorts"):
+            s.v[k].trace_add("write", s.refresh)
+        s.v["tighten"].trace_add("write", s.on_manual)
+        s.v["ai"].trace_add("write", s.probe_ai)
         s.update_help()
         r.drop_target_register(DND_FILES)
         r.dnd_bind("<<Drop>>", s.on_drop)
@@ -73,6 +89,7 @@ class App:
         st.configure("TScale", background=PANEL, troughcolor=TROUGH)
         st.configure("TCombobox", fieldbackground=PANEL, background=PANEL, foreground=FG, arrowcolor=FG)
         st.configure("TSpinbox", fieldbackground=PANEL, background=PANEL, foreground=FG, arrowcolor=FG)
+        st.configure("TEntry", fieldbackground=TROUGH, foreground=FG)
 
     def layout(s):
         r = s.root
@@ -118,7 +135,7 @@ class App:
         lf = ttk.Frame(left)
         lf.pack(fill="both", expand=True)
         s.tree = ttk.Treeview(lf, columns=("len", "status", "kept"), height=4, selectmode="extended")
-        for col, text, w in (("#0", "File", 300), ("len", "Length", 70), ("status", "Status", 130), ("kept", "Kept", 70)):
+        for col, text, w in (("#0", "File", 300), ("len", "Length", 70), ("status", "Status", 150), ("kept", "Kept", 70)):
             s.tree.heading(col, text=text, anchor="w")
             s.tree.column(col, width=w, anchor="w")
         sb = ttk.Scrollbar(lf, command=s.tree.yview)
@@ -134,9 +151,10 @@ class App:
         hd = ttk.Frame(left)
         hd.pack(fill="x", pady=(10, 2))
         ttk.Label(hd, text="What it tracks, and what it keeps", foreground=MUTED).pack(side="left")
-        for txt, col in (("both", AMBER), ("visual", CYAN), ("audio", OK)):
-            tk.Label(hd, text=f"■ {txt}", fg=col, bg=BG, font=("Segoe UI", 9)).pack(side="right", padx=6)
-        s.tl = tk.Canvas(left, height=104, bg=BG, highlightthickness=0)
+        for txt, col in (("short", ORANGE), ("cold open", "white"), ("mixed", AMBER), ("speech", PINK), ("visual", CYAN), ("audio", OK)):
+            tk.Label(hd, text=("▼ " if txt == "cold open" else "■ ") + txt, fg=col, bg=BG,
+                     font=("Segoe UI", 9)).pack(side="right", padx=6)
+        s.tl = tk.Canvas(left, height=164, bg=BG, highlightthickness=0)
         s.tl.pack(fill="x")
         s.tl.bind("<Configure>", s.draw)
 
@@ -154,7 +172,7 @@ class App:
         s.stage_lbls = []
         for i in range(len(STAGES)):
             sr.columnconfigure(i, weight=1)
-            lab = ttk.Label(sr)
+            lab = ttk.Label(sr, font=("Segoe UI", 9))
             lab.grid(row=0, column=i, sticky="w")
             s.stage_lbls.append(lab)
             s.paint_stage(i)
@@ -171,72 +189,212 @@ class App:
         s.sublbl.pack(anchor="w")
 
         s.result = ttk.Frame(left, style="Card.TFrame")
-        s.res_lbl = ttk.Label(s.result, style="Card.TLabel", font=("Segoe UI", 11, "bold"), foreground=OK)
-        s.res_lbl.pack(side="left", padx=12, pady=10)
+        col = ttk.Frame(s.result, style="Card.TFrame")
+        col.pack(side="left", padx=12, pady=8)
+        s.res_lbl = ttk.Label(col, style="Card.TLabel", font=("Segoe UI", 11, "bold"), foreground=OK)
+        s.res_lbl.pack(anchor="w")
+        s.res_notes = ttk.Label(col, style="Muted.TLabel", wraplength=480, justify="left")
+        s.res_notes.pack(anchor="w")
         ttk.Button(s.result, text="Play", command=lambda: s.open_path(s.out_video)).pack(side="right", padx=(0, 10))
         ttk.Button(s.result, text="Open folder", command=lambda: s.open_path(s.out_folder)).pack(side="right", padx=4)
+        s.shorts_btn = ttk.Button(s.result, text="Open Shorts", command=lambda: s.open_path(s.out_shorts), state="disabled")
+        s.shorts_btn.pack(side="right", padx=4)
 
-        # ----- right: settings, each one explained -----
-        ttk.Label(right, text="What counts as a good moment", style="Card.TLabel",
+        # ----- right: what it decided, and the few switches that matter -----
+        ttk.Label(right, text="Smart cut", style="Card.TLabel",
                   font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=14, pady=(12, 0))
-        s.slider(right, "balance", "What to look for", 0, 1, "Audio: voice, laughs", "Visual: motion, changes")
-        s.slider(right, "target", "How much to keep", 3, 60, "Short & punchy", "Keep more")
-        s.slider(right, "pre", "Run-up before each moment", 0, 15, "None", "15 s")
-        s.slider(right, "post", "Wind-down after each moment", 0, 15, "None", "15 s")
+        s.mode_lbl = ttk.Label(right, style="Val.TLabel")
+        s.mode_lbl.pack(anchor="w", padx=14, pady=(2, 0))
+        s.notes_lbl = ttk.Label(right, style="Help.TLabel", wraplength=360, justify="left")
+        s.notes_lbl.pack(anchor="w", padx=14, pady=(4, 0))
+        btns = ttk.Frame(right, style="Card.TFrame")
+        btns.pack(fill="x", padx=14, pady=(8, 0))
+        ttk.Button(btns, text="Fine-tune…", command=s.tune_dialog).pack(side="left")
+        ttk.Button(btns, text="Series & Shorts…", command=s.series_dialog).pack(side="left", padx=6)
+        ttk.Button(btns, text="Back to Auto", command=lambda: s.v["manual"].set(False)).pack(side="left")
+
         opt = ttk.Frame(right, style="Card.TFrame")
-        opt.pack(fill="x", padx=14, pady=(16, 8))
-        ttk.Checkbutton(opt, text="Watch the video too (finds visual gags)", variable=s.v["visual"],
-                        style="Card.TCheckbutton").pack(anchor="w")
-        ttk.Label(opt, text="Slower first scan of a long VOD. The result is saved, so later runs skip it.",
-                  style="Help.TLabel", wraplength=350, justify="left").pack(anchor="w", pady=(0, 8))
-        trk = ttk.Frame(opt, style="Card.TFrame")
-        trk.pack(anchor="w")
-        ttk.Label(trk, text="Mic audio track", style="Card.TLabel").pack(side="left")
-        ttk.Spinbox(trk, from_=1, to=8, width=4, textvariable=s.v["track"]).pack(side="left", padx=8)
-        ttk.Checkbutton(opt, text="NVIDIA GPU encoding (faster render)", variable=s.v["gpu"],
-                        style="Card.TCheckbutton").pack(anchor="w", pady=(8, 0))
+        opt.pack(fill="x", padx=14, pady=(14, 8))
+        for key, text in (("visual", "Watch the video (finds visual gags)"),
+                          ("speech", "Read speech (finds jokes and reactions)")):
+            cb = ttk.Checkbutton(opt, text=text, variable=s.v[key], style="Card.TCheckbutton")
+            cb.pack(anchor="w", pady=1)
+            if key == "speech":
+                s.speech_cb = cb
+        s.speech_help = ttk.Label(opt, text="Scanning a long VOD takes a while, mostly the speech. It is saved, so "
+                                            "later runs skip it.", style="Help.TLabel", wraplength=360, justify="left")
+        s.speech_help.pack(anchor="w", pady=(0, 6))
+        for key, text in (("hook", "Open with the best moment as a teaser"), ("shorts", "Also make 3 to 5 Shorts (vertical)")):
+            ttk.Checkbutton(opt, text=text, variable=s.v[key], style="Card.TCheckbutton").pack(anchor="w", pady=1)
+        ar = ttk.Frame(opt, style="Card.TFrame")
+        ar.pack(fill="x", pady=(10, 0))
+        ttk.Label(ar, text="AI director", style="Card.TLabel").pack(side="left")
+        ttk.Combobox(ar, textvariable=s.v["ai"], values=list(AI_MODES), state="readonly", width=22).pack(side="left", padx=8)
+        s.ai_lbl = ttk.Label(opt, text="Looking for a local AI…", style="Help.TLabel", wraplength=360, justify="left")
+        s.ai_lbl.pack(anchor="w", pady=(3, 0))
+        ttk.Label(opt, text="Rates the candidate moments from what was said, drops the weak ones, picks the teaser and "
+                            "writes chapter titles. Needs speech reading. Local AI uses Ollama (or llama.cpp / LM Studio) "
+                            "on this PC: free, offline.",
+                  style="Help.TLabel", wraplength=360, justify="left").pack(anchor="w", pady=(2, 8))
+
+    def tune_dialog(s):
+        """Everything the app normally decides itself. Moving a manual control takes over from Auto."""
+        if s.tune is not None and s.tune.winfo_exists():
+            s.tune.deiconify()
+            s.tune.lift()
+            return
+        w = s.tune = tk.Toplevel(s.root)
+        w.title("Fine-tune")
+        w.configure(bg=PANEL)
+        w.geometry("430x720")
+        w.transient(s.root)
+        card = ttk.Frame(w, style="Card.TFrame")
+        card.pack(fill="both", expand=True, padx=4)
+        ttk.Label(card, text="Limits (work with Auto too)", style="Card.TLabel",
+                  font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=14, pady=(12, 4))
+        r1 = ttk.Frame(card, style="Card.TFrame")
+        r1.pack(fill="x", padx=14, pady=2)
+        ttk.Label(r1, text="Max length (min)", style="Card.TLabel").pack(side="left")
+        ttk.Spinbox(r1, from_=0, to=240, width=5, textvariable=s.v["maxmin"]).pack(side="left", padx=8)
+        ttk.Label(r1, text="0 = automatic", style="Muted.TLabel").pack(side="left")
+        r2 = ttk.Frame(card, style="Card.TFrame")
+        r2.pack(fill="x", padx=14, pady=(6, 2))
+        ttk.Label(r2, text="Speech accuracy", style="Card.TLabel").pack(side="left")
+        ttk.Combobox(r2, textvariable=s.v["speech_acc"], values=list(E.SPEECH_MODELS), state="readonly",
+                     width=10).pack(side="left", padx=8)
+        ttk.Label(card, text="Fast is quickest, Best reads noisy gameplay audio better but is several times slower.",
+                  style="Help.TLabel", wraplength=380, justify="left").pack(anchor="w", padx=14)
+        r6 = ttk.Frame(card, style="Card.TFrame")
+        r6.pack(fill="x", padx=14, pady=(12, 2))
+        ttk.Label(r6, text="Mic audio track", style="Card.TLabel").pack(side="left")
+        ttk.Spinbox(r6, from_=1, to=8, width=4, textvariable=s.v["track"]).pack(side="left", padx=8)
+        ttk.Checkbutton(card, text="Even out volume for YouTube", variable=s.v["normalize"],
+                        style="Card.TCheckbutton").pack(anchor="w", padx=14, pady=1)
+        ttk.Checkbutton(card, text="NVIDIA GPU encoding (faster render)", variable=s.v["gpu"],
+                        style="Card.TCheckbutton").pack(anchor="w", padx=14, pady=1)
+        r4 = ttk.Frame(card, style="Card.TFrame")
+        r4.pack(fill="x", padx=14, pady=(10, 2))
+        ttk.Label(r4, text="Local AI model", style="Card.TLabel").pack(side="left")
+        s.ai_model_cb = ttk.Combobox(r4, textvariable=s.v["ai_model"], values=["Auto"] + s.ai_models, state="readonly", width=22)
+        s.ai_model_cb.pack(side="left", padx=8)
+        ttk.Label(card, text="Auto picks an installed model that runs on this PC, around 3 to 8 billion parameters. "
+                             "Cloud models are never used for Local AI.", style="Help.TLabel", wraplength=380,
+                  justify="left").pack(anchor="w", padx=14)
+        r5 = ttk.Frame(card, style="Card.TFrame")
+        r5.pack(fill="x", padx=14, pady=(10, 2))
+        ttk.Label(r5, text="Claude API key", style="Card.TLabel").pack(side="left")
+        ttk.Entry(r5, textvariable=s.key_var, show="•", width=26).pack(side="left", padx=8)
+        ttk.Label(card, text="Only for the optional Claude API choice (paid, not needed). Saved on this PC in plain text. "
+                             "Empty it and build to forget it.", style="Help.TLabel", wraplength=380,
+                  justify="left").pack(anchor="w", padx=14)
+        ttk.Label(card, text="Manual controls (moving one takes over from Auto)", style="Card.TLabel",
+                  font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=14, pady=(16, 0))
+        s.slider(card, "balance", "What to look for", 0, 1, "Audio: voice, laughs", "Visual: motion, changes")
+        s.slider(card, "select", "How picky", 0, 1, "Keep the decent stuff", "Only the standouts")
+        s.slider(card, "breathe", "Breathing room", 0, 10, "Snappy", "Let it land")
+        r3 = ttk.Frame(card, style="Card.TFrame")
+        r3.pack(fill="x", padx=14, pady=(12, 8))
+        ttk.Label(r3, text="Trim dead stretches", style="Card.TLabel").pack(side="left")
+        ttk.Combobox(r3, textvariable=s.v["tighten"], values=E.TIGHT, state="readonly", width=7).pack(side="left", padx=8)
+        ttk.Button(card, text="Back to Auto", command=lambda: s.v["manual"].set(False)).pack(anchor="w", padx=14)
+        s.update_help()
+
+    def series_dialog(s):
+        """Make each video understandable on its own, and shape the Shorts."""
+        if s.series is not None and s.series.winfo_exists():
+            s.series.deiconify()
+            s.series.lift()
+            return
+        w = s.series = tk.Toplevel(s.root)
+        w.title("Series & Shorts")
+        w.configure(bg=PANEL)
+        w.geometry("470x560")
+        w.transient(s.root)
+        card = ttk.Frame(w, style="Card.TFrame")
+        card.pack(fill="both", expand=True, padx=4)
+        ttk.Label(card, text="For a series of videos", style="Card.TLabel",
+                  font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=14, pady=(12, 4))
+        r1 = ttk.Frame(card, style="Card.TFrame")
+        r1.pack(fill="x", padx=14, pady=2)
+        ttk.Label(r1, text="This video is Part", style="Card.TLabel").pack(side="left")
+        ttk.Spinbox(r1, from_=0, to=99, width=4, textvariable=s.v["part"]).pack(side="left", padx=8)
+        ttk.Label(r1, text="0 = a standalone video", style="Muted.TLabel").pack(side="left")
+        ttk.Label(card, text="Recap for someone who has not seen the earlier parts (optional)", style="Card.TLabel").pack(
+            anchor="w", padx=14, pady=(10, 2))
+        ttk.Entry(card, textvariable=s.v["series_note"], width=56).pack(anchor="w", padx=14)
+        ttk.Label(card, text="One line, like: Last time the bridge collapsed, so today we try again. Leave it empty and "
+                             "the AI director writes one from your opening minutes. It shows on a short title card after "
+                             "the opening teaser.", style="Help.TLabel", wraplength=420, justify="left").pack(anchor="w", padx=14)
+        ttk.Checkbutton(card, text="Add a title card (Part number and recap)", variable=s.v["card"],
+                        style="Card.TCheckbutton").pack(anchor="w", padx=14, pady=(10, 1))
+        ttk.Checkbutton(card, text="Include a short setup clip from your early footage", variable=s.v["setup"],
+                        style="Card.TCheckbutton").pack(anchor="w", padx=14, pady=1)
+        ttk.Label(card, text="The setup clip is where you explain the goal or what happened last time, so a new viewer "
+                             "is not lost. Slow lead-ins before the first real moment are dropped.", style="Help.TLabel",
+                  wraplength=420, justify="left").pack(anchor="w", padx=14)
+        ttk.Label(card, text="Shorts", style="Card.TLabel", font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=14, pady=(18, 4))
+        r2 = ttk.Frame(card, style="Card.TFrame")
+        r2.pack(fill="x", padx=14, pady=2)
+        ttk.Label(r2, text="Layout", style="Card.TLabel").pack(side="left")
+        ttk.Combobox(r2, textvariable=s.v["shorts_layout"], values=list(LAYOUTS), state="readonly", width=30).pack(side="left", padx=8)
+        ttk.Checkbutton(card, text="Put the premise on screen for the first 3 seconds (needs the AI director)",
+                        variable=s.v["shorts_hook"], style="Card.TCheckbutton").pack(anchor="w", padx=14, pady=(8, 1))
+        ttk.Label(card, text="Shorts are vertical (1080 x 1920), up to 59 seconds, and start on the setup right before the "
+                             "reaction. The app picks 3 to 5 per project, so put one week of VODs in one project. Each Short "
+                             "comes with a subtitle file and a plan with the opening line and a hook caption.",
+                  style="Help.TLabel", wraplength=420, justify="left").pack(anchor="w", padx=14, pady=(2, 0))
 
     def slider(s, parent, key, title, lo, hi, lt, rt):
         box = ttk.Frame(parent, style="Card.TFrame")
-        box.pack(fill="x", padx=14, pady=(12, 0))
+        box.pack(fill="x", padx=14, pady=(10, 0))
         top = ttk.Frame(box, style="Card.TFrame")
         top.pack(fill="x")
         ttk.Label(top, text=title, style="Card.TLabel", font=("Segoe UI", 10, "bold")).pack(side="left")
         val = ttk.Label(top, style="Val.TLabel")
         val.pack(side="right")
-        sc = ttk.Scale(box, from_=lo, to=hi, variable=s.v[key], command=s.on_slide)
+        sc = ttk.Scale(box, from_=lo, to=hi, variable=s.v[key], command=s.on_manual)
         sc.pack(fill="x", pady=(4, 0))
         ends = ttk.Frame(box, style="Card.TFrame")
         ends.pack(fill="x")
         ttk.Label(ends, text=lt, style="Muted.TLabel").pack(side="left")
         ttk.Label(ends, text=rt, style="Muted.TLabel").pack(side="right")
-        hp = ttk.Label(box, style="Help.TLabel", wraplength=350, justify="left")
+        hp = ttk.Label(box, style="Help.TLabel", wraplength=380, justify="left")
         hp.pack(anchor="w", pady=(3, 0))
         s.sl[key] = (val, hp)
         s.scales.append(sc)
 
     def update_help(s):
         v, vis = s.v, s.v["visual"].get()
-        pct, bal = round(v["target"].get()), v["balance"].get()
+        man, bal, picky, br = v["manual"].get(), v["balance"].get(), v["select"].get(), v["breathe"].get()
         tot = sum(s.durs.get(f, 0) for f in s.files)
-        word = ("Audio only" if not vis or bal < .15 else "Mostly audio" if bal < .4 else "Both equally"
-                if bal <= .6 else "Mostly visual" if bal <= .85 else "Visual only")
-        cap = (f"At most {pct}% of your {E.mmss(tot)} of footage, about {E.mmss(tot * pct / 100)}."
-               if tot else f"At most {pct}% of your footage.")
-        now = f" Right now it would keep {E.mmss(s.kept)}." if s.kept is not None else ""
+        s.mode_lbl.config(text="Auto: it is choosing everything" if not man else "Using your own settings",
+                          foreground="#b9a8ff" if not man else AMBER)
+        s.notes_lbl.config(text="\n".join("• " + n for n in s.notes) if s.notes else
+                           "Drop footage in and build once. What it decided, and why, shows up here.")
+        bword = ("Audio only" if not vis or bal < .15 else "Mostly audio" if bal < .4 else "Both equally"
+                 if bal <= .6 else "Mostly visual" if bal <= .85 else "Visual only")
+        pword = ("Keeps nearly everything" if picky < .15 else "Easygoing" if picky < .4 else "Balanced"
+                 if picky < .65 else "Picky" if picky < .9 else "Only the standouts")
+        now = (f"Right now: {E.mmss(s.kept)} from {E.mmss(tot)} of footage."
+               if s.kept is not None and tot else "Length is automatic: it grows with how eventful your stream was.")
         texts = {
-            "balance": (word, "Left cuts on your voice (yelling, laughing, reactions). Right cuts on what happens "
-                              "on screen (explosions, glitches, sudden big movement). Middle takes either kind."
-                        if vis else "Video scan is off, so only audio is used. Tick 'Watch the video too' below."),
-            "target": (f"{pct}%", cap + now + " It can come out shorter if there are not enough good moments."),
-            "pre": (f"{round(v['pre'].get())} s", "Seconds kept before each moment, so the build-up to the joke is in the clip."),
-            "post": (f"{round(v['post'].get())} s", "Seconds kept after each moment, so the reaction and aftermath are in the clip."),
+            "balance": (bword, "Left cuts on your voice (yells, laughs). Right cuts on the screen (explosions, "
+                               "glitches, chaos). Middle takes either." if vis else
+                        "Video scan is off, so only audio is used."),
+            "select": (pword, "Higher keeps only the biggest moments, lower keeps the decent ones too. " + now),
+            "breathe": (f"{round(br)} s before · {max(1, round(br * .7))} s after",
+                        "Setup kept before each moment and aftermath after it. Smaller is snappier."),
         }
         for k, (val, hp) in s.sl.items():
             val.config(text=texts[k][0])
             hp.config(text=texts[k][1])
 
-    def on_slide(s, _=None):
+    def on_manual(s, *_):
+        if not s.applying and not s.v["manual"].get():
+            s.v["manual"].set(True)                       # touching a manual control takes over from Auto
+        s.refresh()
+
+    def refresh(s, *_):
         s.update_help()
         if s.pending:
             s.root.after_cancel(s.pending)
@@ -247,21 +405,24 @@ class App:
         c.delete("all")
         w, h = c.winfo_width(), c.winfo_height()
         x0, x1 = 58, max(w - 4, 60)
-        lanes = [("Audio", 2, 34, OK), ("Visual", 38, 70, CYAN), ("Kept", 74, 102, None)]
+        lanes = [("Audio", 2, 30, OK), ("Visual", 33, 61, CYAN), ("Speech", 64, 92, PINK), ("Kept", 96, 134, None),
+                 ("Shorts", 138, 160, None)]
         for name, y0, y1, _c in lanes:
             c.create_rectangle(x0, y0, x1, y1, fill=TROUGH, outline="")
             c.create_text(4, (y0 + y1) / 2, text=name, anchor="w", fill=MUTED, font=("Segoe UI", 9))
         if not s.view:
-            c.create_text((x0 + x1) / 2, 52, fill=MUTED,
+            c.create_text((x0 + x1) / 2, 66, fill=MUTED,
                           text="Build once (or reopen a built project) to see what it tracks here")
             return
-        tot = sum(len(sc[0]) for sc, _ in s.view) * E.WIN
+        first = s.view[0][0]
+        for arr, (_n, y0, y1, _c), why in ((first.v, lanes[1], "video scan off"), (first.s, lanes[2], "speech reading off")):
+            if arr is None:
+                c.create_text(x0 + 8, (y0 + y1) / 2, text=why, anchor="w", fill=MUTED)
+        tot = sum(len(sc.a) for sc, _ in s.view) * E.WIN
         k, ox = (x1 - x0) / tot, float(x0)
-        if s.view[0][0][1] is None:
-            c.create_text(x0 + 8, 54, text="video scan off", anchor="w", fill=MUTED)
-        for sc, segs in s.view:
-            fw = len(sc[0]) * E.WIN * k
-            for (_n, y0, y1, col), arr in zip(lanes, sc):
+        for vi, (sc, segs) in enumerate(s.view):
+            fw = len(sc.a) * E.WIN * k
+            for (_n, y0, y1, col), arr in zip(lanes, (sc.a, sc.v, sc.s)):
                 if arr is None:
                     continue
                 m = max(1, min(int(fw), len(arr)))
@@ -272,44 +433,73 @@ class App:
                         x = ox + j * fw / m
                         c.create_line(x, y1, x, y1 - val * (y1 - y0), fill=col)
             for b, e, kind in segs:
-                c.create_rectangle(ox + b * k, 76, max(ox + e * k, ox + b * k + 1), 100, fill=KIND[kind], outline="")
+                c.create_rectangle(ox + b * k, 98, max(ox + e * k, ox + b * k + 1), 132,
+                                   fill=KIND.get(kind, AMBER), outline="")
+            for si, b, e, _kind in s.shorts:
+                if si == vi:
+                    c.create_rectangle(ox + b * k, 140, max(ox + e * k, ox + b * k + 3), 158, fill=ORANGE, outline="")
+            if s.hook and s.hook[0] == vi:
+                hx = ox + s.hook[1] * k
+                c.create_polygon(hx - 6, 96, hx + 6, 96, hx, 108, fill="white", outline="")
             ox += fw
             c.create_line(ox, 0, ox, h, fill=BG, width=2)
 
     # ---------- live preview ----------
     def cfg_now(s):
         v = s.v
-        return dict(target=round(v["target"].get()), pre=round(v["pre"].get()), post=round(v["post"].get()),
-                    balance=round(v["balance"].get(), 2), track=int(v["track"].get()) - 1,
-                    gpu=v["gpu"].get(), visual=v["visual"].get())
+        return dict(manual=v["manual"].get(), balance=round(v["balance"].get(), 2), select=v["select"].get(),
+                    breathe=v["breathe"].get(), tighten=E.TIGHT.index(v["tighten"].get()),
+                    max_min=int(v["maxmin"].get()), hook=v["hook"].get(), normalize=v["normalize"].get(),
+                    visual=v["visual"].get(), speech=v["speech"].get(),
+                    speech_model=E.SPEECH_MODELS[v["speech_acc"].get()], ai=AI_MODES[v["ai"].get()],
+                    ai_model="" if v["ai_model"].get() == "Auto" else v["ai_model"].get(), ai_pull_ok=False,
+                    api_key=s.key_var.get().strip(), track=int(v["track"].get()) - 1, gpu=v["gpu"].get(),
+                    shorts=v["shorts"].get(), shorts_layout=LAYOUTS[v["shorts_layout"].get()],
+                    shorts_hook=v["shorts_hook"].get(), part=int(v["part"].get()),
+                    series_note=v["series_note"].get().strip(), card=v["card"].get(), setup=v["setup"].get())
 
     def preview(s):
         s.pending = None
         try:
             c = s.cfg_now()
-        except tk.TclError:
+        except (tk.TclError, ValueError, KeyError):
             return
-        s.view, s.kept = [], 0.0
+        s.view, s.kept, s.hook, s.notes, s.shorts = [], 0.0, None, [], []
+        peaks, size, plans = [], -1, {}
         for f in s.files:
             if f in s.sig:
                 sc = s.sig[f]
-                segs = E.pick(sc, c["balance"], c["target"], c["pre"], c["post"])
-                s.view.append((sc, segs))
-                s.kept += sum(e - b for b, e, _ in segs)
+                pl = E.plan(sc, c)
+                plans[f] = (sc, pl)
+                s.view.append((sc, pl["segs"]))
+                s.kept += sum(e - b for b, e, _ in pl["segs"])
+                peaks.append((*E.best_moment(sc, pl["w"]), len(s.view) - 1))
+                if len(sc.a) > size:
+                    size, s.notes = len(sc.a), list(pl["notes"])
         if not s.view:
             s.kept = None
+        else:
+            if c["hook"] and sum(len(x) for _, x in s.view) >= 3:
+                best = max(peaks)
+                s.hook = (best[2], best[1])
+                s.kept += 10.0
+            if c["shorts"]:
+                order = [f for f in s.files if f in plans]
+                chosen = E.select_shorts(E.shorts_candidates(plans, order, {}))
+                s.shorts = [(order.index(x["f"]), x["s"], x["e"], x["kind"]) for x in chosen]
+                s.notes.append(f"Shorts: {len(chosen)} picked ({', '.join(sorted({x['kind'] for x in chosen})) or 'none found'})")
         s.update_help()
         s.draw()
 
     def load_cached(s, *_):
-        """Pick up earlier analysis from disk so the timeline and sliders work before building again."""
+        """Pick up earlier analysis from disk so the timeline works before building again."""
         s.sig.clear()
         try:
             c = s.cfg_now()
-        except tk.TclError:
+        except (tk.TclError, ValueError, KeyError):
             return
         for f in s.files:
-            got = E.cached(s.proj_path(), f, c["track"], c["visual"])
+            got = E.cached(s.proj_path(), f, c["track"], c["visual"], c["speech"], c["speech_model"])
             if got and len(got[0]):
                 s.sig[f] = E.scores(*got)
         s.preview()
@@ -341,9 +531,11 @@ class App:
         s.clear_files()
         gone = [f for f in d.get("files", []) if not Path(f).exists()]
         s.add_paths([f for f in d.get("files", []) if f not in gone])
+        s.applying = True
         for k, val in d.get("cfg", {}).items():
             if k in s.v:
                 s.v[k].set(val)
+        s.applying = False
         s.load_cached()
         s.sublbl.config(text=f"Loaded project. {len(gone)} missing file(s) skipped." if gone else "Project loaded.")
 
@@ -412,12 +604,18 @@ class App:
         s.tree.delete(*s.tree.get_children())
         s.preview()
 
-    # ---------- ffmpeg setup ----------
+    # ---------- tools setup ----------
     def start_tools(s):
         s.tool_retry.pack_forget()
         threading.Thread(target=s.setup_tools, daemon=True).start()
 
     def setup_tools(s):
+        try:
+            import faster_whisper  # noqa: F401  (is speech reading part of this build?)
+            s.q.put(("speech", True))
+        except Exception:
+            s.q.put(("speech", False))
+        s.q.put(("localai", E.find_local_ai(start=False)))
         try:
             if not E.ffmpeg_ready():
                 s.q.put(("tools", "download"))
@@ -426,18 +624,45 @@ class App:
         except Exception as e:
             s.q.put(("tools", f"fail:{e}"))
 
+    def probe_ai(s, *_):
+        if s.v["ai"].get() == "Local AI (free)":
+            threading.Thread(target=lambda: s.q.put(("localai", E.find_local_ai(start=False))), daemon=True).start()
+        else:
+            s.ai_lbl.config(text="Claude API: set your key in Fine-tune. It is paid, so only use it if you want to."
+                            if s.v["ai"].get() != "Off" else "The AI director is off. Moments are chosen automatically.")
+
     # ---------- running a build ----------
     def go(s):
         if not s.files:
             return messagebox.showinfo("Stream Cutter", "Drop at least one video in first.")
         try:
             cfg = s.cfg_now()
-        except tk.TclError:
+        except (tk.TclError, ValueError, KeyError):
             return messagebox.showerror("Stream Cutter", "Check the settings values.")
+        saved = E.load_config()
+        if cfg["api_key"] and cfg["api_key"] != os.environ.get("ANTHROPIC_API_KEY"):
+            saved["anthropic_key"] = cfg["api_key"]
+        elif not cfg["api_key"]:
+            saved.pop("anthropic_key", None)               # emptying the box forgets the saved key
+        E.save_config(saved)
+        if cfg["ai"] == "local" and cfg["speech"]:
+            ai = E.find_local_ai(start=False)
+            if ai is None and not E.ollama_exe():
+                if not messagebox.askyesno("Local AI not found", "The AI director needs a local AI such as Ollama (free, "
+                                           "ollama.com) running on this PC, and I could not find one.\n\nBuild without the AI director?"):
+                    return
+                cfg["ai"] = "off"
+            elif ai is not None and not E.choose_model(ai["models"], cfg["ai_model"]):
+                if ai["kind"] == "ollama" and messagebox.askyesno(
+                        "Download a small AI model?", "Ollama has no model installed that can run here. Download a small free "
+                        "one (about 2.5 GB, one time)? After that it works offline."):
+                    cfg["ai_pull_ok"] = True
+                else:
+                    cfg["ai"] = "off"
         proj = s.save()
         s.running, s.frac, s.t0 = True, 0.0, time.time()
         s.cancel.clear()
-        s.view, s.kept = [], None
+        s.view, s.kept, s.hook, s.notes = [], None, None, []
         s.draw()
         s.update_help()
         s.result.pack_forget()
@@ -445,7 +670,8 @@ class App:
         for i in range(len(STAGES)):
             s.paint_stage(i)
         s.main.config(value=0)
-        s.sub.config(value=0)
+        s.sub.stop()
+        s.sub.config(mode="determinate", value=0)
         s.pct.config(text="0%")
         s.sublbl.config(text="Starting…", foreground=MUTED)
         for f in s.files:
@@ -471,7 +697,7 @@ class App:
     def paint_stage(s, i):
         icon, col = {"wait": ("○", MUTED), "run": (SPIN[s.spin % 4], ACCENT),
                      "done": ("✓", OK), "err": ("✗", BAD)}[s.stage_state[i]]
-        s.stage_lbls[i].config(text=f"{icon}  {STAGES[i]}", foreground=col)
+        s.stage_lbls[i].config(text=f"{icon} {STAGES[i]}", foreground=col)
 
     def tick(s):
         s.spin += 1
@@ -495,6 +721,8 @@ class App:
     def end_run(s, text, color):
         s.running = False
         s.busy(False)
+        s.sub.stop()
+        s.sub.config(mode="determinate")
         s.clock.config(text="")
         s.sublbl.config(text=text, foreground=color)
 
@@ -508,7 +736,12 @@ class App:
             s.main.config(value=m[1] * 100)
             s.pct.config(text=f"{m[1] * 100:.0f}%")
         elif k == "sub":
-            s.sub.config(value=m[1] * 100)
+            if m[1] is None:                                   # something with no measurable progress
+                s.sub.config(mode="indeterminate")
+                s.sub.start(12)
+            else:
+                s.sub.stop()
+                s.sub.config(mode="determinate", value=m[1] * 100)
             s.sublbl.config(text=m[2], foreground=MUTED)
         elif k == "file":
             if s.tree.exists(m[1]):
@@ -517,13 +750,15 @@ class App:
             s.durs[m[1]] = m[2]
             s.update_help()
         elif k == "analysis":
-            s.sig[m[1]] = E.scores(m[2], m[3])
+            s.sig[m[1]] = E.scores(m[2], m[3], m[4])
             s.preview()
         elif k == "done":
             d = m[1]
-            s.out_video, s.out_folder = d["video"], d["folder"]
-            s.res_lbl.config(text=f"✓ Rough cut ready: {d['moments']} moments, {E.mmss(d['kept'])} "
-                                  f"from {E.mmss(d['src'])} of footage")
+            s.out_video, s.out_folder, s.out_shorts = d["video"], d["folder"], d.get("shorts_dir")
+            s.shorts_btn.config(state="normal" if s.out_shorts else "disabled")
+            s.res_lbl.config(text=f"✓ Rough cut ready: {E.mmss(d['kept'])} from {E.mmss(d['src'])} of footage"
+                                  + (f" + {d['shorts']} Shorts" if d.get("shorts") else ""))
+            s.res_notes.config(text="  ·  ".join(d["notes"]))
             s.result.pack(fill="x", pady=8)
             s.end_run("Finished", OK)
         elif k in ("error", "cancelled"):
@@ -534,6 +769,23 @@ class App:
             s.end_run("Failed." if k == "error" else "Cancelled.", BAD if k == "error" else MUTED)
             if k == "error":
                 messagebox.showerror("Stream Cutter", m[1])
+        elif k == "localai":
+            ai = m[1]
+            s.ai_models = [n for n, _ in ai["models"]] if ai else []
+            if s.ai_model_cb is not None:
+                s.ai_model_cb.config(values=["Auto"] + s.ai_models)
+            if s.v["ai"].get() == "Local AI (free)":
+                name = "Ollama" if ai and ai["kind"] == "ollama" else "a local AI server"
+                model = E.choose_model(ai["models"], "") if ai else ""
+                s.ai_lbl.config(text="No local AI found. Open Ollama (ollama.com) and it will be used." if ai is None else
+                                f"Found {name} on this PC. " + (f"Will use {model}." if model else
+                                "No model installed yet; it can download a small one for you."))
+        elif k == "speech":
+            if not m[1]:
+                s.v["speech"].set(False)
+                s.speech_cb.config(state="disabled", text="Read speech (not in this build)")
+                s.speech_help.config(text="This is the lite build. Download the speech build from GitHub Actions to "
+                                          "find jokes and reactions from what you say.")
         elif k == "tools":
             if m[1] == "ready":
                 s.tools.pack_forget()
