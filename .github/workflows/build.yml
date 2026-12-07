@@ -11,7 +11,12 @@ permissions:
 
 jobs:
   build:
+    name: Build (${{ matrix.variant }})
     runs-on: windows-latest
+    strategy:
+      fail-fast: false          # if the speech build has a packaging problem, the lite build still finishes
+      matrix:
+        variant: [speech, lite]
     steps:
       - uses: actions/checkout@v4
 
@@ -22,20 +27,41 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt pyinstaller
 
+      - name: Install speech reading
+        if: matrix.variant == 'speech'
+        run: pip install -r requirements-speech.txt
+
       - name: Build the app
-        run: pyinstaller --noconfirm --windowed --name StreamCutter --collect-all tkinterdnd2 main.py
+        shell: pwsh
+        run: |
+          $flags = @("--noconfirm", "--windowed", "--name", "StreamCutter", "--collect-all", "tkinterdnd2")
+          if ("${{ matrix.variant }}" -eq "speech") {
+            $flags += @("--collect-all", "faster_whisper", "--collect-all", "ctranslate2", "--collect-all", "onnxruntime",
+                        "--collect-all", "av", "--collect-all", "tokenizers", "--collect-all", "huggingface_hub")
+          }
+          pyinstaller @flags main.py
+
+      - name: Check speech reading loads inside the built app
+        if: matrix.variant == 'speech'
+        shell: pwsh
+        run: |
+          Start-Process -FilePath "dist/StreamCutter/StreamCutter.exe" -ArgumentList "--selftest" -Wait -WorkingDirectory "dist/StreamCutter"
+          if (-not (Test-Path "dist/StreamCutter/selftest.txt")) { throw "The built app did not run its self-test" }
+          Get-Content "dist/StreamCutter/selftest.txt"
+          if (-not (Select-String -Path "dist/StreamCutter/selftest.txt" -Pattern "^OK")) { throw "Speech reading did not load in the built app" }
+          Remove-Item "dist/StreamCutter/selftest.txt"
 
       - name: Zip the app
         shell: pwsh
-        run: Compress-Archive -Path dist/StreamCutter -DestinationPath StreamCutter-windows.zip
+        run: Compress-Archive -Path dist/StreamCutter -DestinationPath StreamCutter-${{ matrix.variant }}.zip
 
       - uses: actions/upload-artifact@v4
         with:
-          name: StreamCutter-windows-run${{ github.run_number }}
-          path: StreamCutter-windows.zip
+          name: StreamCutter-${{ matrix.variant }}-run${{ github.run_number }}
+          path: StreamCutter-${{ matrix.variant }}.zip
 
       - name: Attach to release (tags only)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: StreamCutter-windows.zip
+          files: StreamCutter-${{ matrix.variant }}.zip
