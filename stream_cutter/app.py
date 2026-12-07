@@ -29,6 +29,7 @@ class App:
         s.files, s.sig, s.durs, s.view, s.notes = [], {}, {}, [], []
         s.sl, s.scales, s.tune, s.ai_models, s.ai_model_cb = {}, [], None, [], None
         s.pending, s.kept, s.hook, s.shorts, s.out_shorts, s.series = None, None, None, [], None, None
+        s.final, s.out_report = {}, None
         s.applying = False
         s.running = s.ready = False
         s.frac, s.t0, s.spin = 0.0, 0.0, 0
@@ -199,6 +200,7 @@ class App:
         ttk.Button(s.result, text="Open folder", command=lambda: s.open_path(s.out_folder)).pack(side="right", padx=4)
         s.shorts_btn = ttk.Button(s.result, text="Open Shorts", command=lambda: s.open_path(s.out_shorts), state="disabled")
         s.shorts_btn.pack(side="right", padx=4)
+        ttk.Button(s.result, text="Open report", command=lambda: s.open_path(s.out_report)).pack(side="right", padx=4)
 
         # ----- right: what it decided, and the few switches that matter -----
         ttk.Label(right, text="Smart cut", style="Card.TLabel",
@@ -221,8 +223,9 @@ class App:
             cb.pack(anchor="w", pady=1)
             if key == "speech":
                 s.speech_cb = cb
-        s.speech_help = ttk.Label(opt, text="Scanning a long VOD takes a while, mostly the speech. It is saved, so "
-                                            "later runs skip it.", style="Help.TLabel", wraplength=360, justify="left")
+        s.speech_help = ttk.Label(opt, text="Reads what is said, by you and by game characters, so dialogue and interactions are "
+                                            "never cut up. Slow on a CPU for a long VOD, but saved for next time.",
+                                  style="Help.TLabel", wraplength=360, justify="left")
         s.speech_help.pack(anchor="w", pady=(0, 6))
         for key, text in (("hook", "Open with the best moment as a teaser"), ("shorts", "Also make 3 to 5 Shorts (vertical)")):
             ttk.Checkbutton(opt, text=text, variable=s.v[key], style="Card.TCheckbutton").pack(anchor="w", pady=1)
@@ -232,9 +235,9 @@ class App:
         ttk.Combobox(ar, textvariable=s.v["ai"], values=list(AI_MODES), state="readonly", width=22).pack(side="left", padx=8)
         s.ai_lbl = ttk.Label(opt, text="Looking for a local AI…", style="Help.TLabel", wraplength=360, justify="left")
         s.ai_lbl.pack(anchor="w", pady=(3, 0))
-        ttk.Label(opt, text="Rates the candidate moments from what was said, drops the weak ones, picks the teaser and "
-                            "writes chapter titles. Needs speech reading. Local AI uses Ollama (or llama.cpp / LM Studio) "
-                            "on this PC: free, offline.",
+        ttk.Label(opt, text="Rates every scene, drops idle chatter and dead time, checks the story still makes sense "
+                            "(restoring what it needs), and writes chapter titles. Needs speech reading. Local AI uses "
+                            "Ollama (or llama.cpp / LM Studio) on this PC: free, offline.",
                   style="Help.TLabel", wraplength=360, justify="left").pack(anchor="w", pady=(2, 8))
 
     def tune_dialog(s):
@@ -291,7 +294,6 @@ class App:
                   font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=14, pady=(16, 0))
         s.slider(card, "balance", "What to look for", 0, 1, "Audio: voice, laughs", "Visual: motion, changes")
         s.slider(card, "select", "How picky", 0, 1, "Keep the decent stuff", "Only the standouts")
-        s.slider(card, "breathe", "Breathing room", 0, 10, "Snappy", "Let it land")
         r3 = ttk.Frame(card, style="Card.TFrame")
         r3.pack(fill="x", padx=14, pady=(12, 8))
         ttk.Label(r3, text="Trim dead stretches", style="Card.TLabel").pack(side="left")
@@ -381,7 +383,7 @@ class App:
             "balance": (bword, "Left cuts on your voice (yells, laughs). Right cuts on the screen (explosions, "
                                "glitches, chaos). Middle takes either." if vis else
                         "Video scan is off, so only audio is used."),
-            "select": (pword, "Higher keeps only the biggest moments, lower keeps the decent ones too. " + now),
+            "select": (pword, "Higher cuts more of the quieter material, lower keeps more of the story. " + now),
             "breathe": (f"{round(br)} s before · {max(1, round(br * .7))} s after",
                         "Setup kept before each moment and aftermath after it. Smaller is snappier."),
         }
@@ -395,6 +397,7 @@ class App:
         s.refresh()
 
     def refresh(s, *_):
+        s.final = {}                                                  # a changed setting makes the last build stale
         s.update_help()
         if s.pending:
             s.root.after_cancel(s.pending)
@@ -471,11 +474,14 @@ class App:
                 sc = s.sig[f]
                 pl = E.plan(sc, c)
                 plans[f] = (sc, pl)
-                s.view.append((sc, pl["segs"]))
-                s.kept += sum(e - b for b, e, _ in pl["segs"])
+                dur = len(sc.a) * E.WIN
+                ed = E.scene_edit(sc, pl["w"], c, dur, f)
+                spans = s.final.get(f) or ed["spans"]                 # after a build: exactly what was cut
+                s.view.append((sc, spans))
+                s.kept += sum(e - b for b, e, _ in spans)
                 peaks.append((*E.best_moment(sc, pl["w"]), len(s.view) - 1))
                 if len(sc.a) > size:
-                    size, s.notes = len(sc.a), list(pl["notes"])
+                    size, s.notes = len(sc.a), pl["notes"][:2] + ed["notes"]
         if not s.view:
             s.kept = None
         else:
@@ -662,7 +668,7 @@ class App:
         proj = s.save()
         s.running, s.frac, s.t0 = True, 0.0, time.time()
         s.cancel.clear()
-        s.view, s.kept, s.hook, s.notes = [], None, None, []
+        s.view, s.kept, s.hook, s.notes, s.final = [], None, None, [], {}
         s.draw()
         s.update_help()
         s.result.pack_forget()
@@ -749,12 +755,15 @@ class App:
         elif k == "dur":
             s.durs[m[1]] = m[2]
             s.update_help()
+        elif k == "final":
+            s.final[m[1]] = m[2]
+            s.preview()
         elif k == "analysis":
             s.sig[m[1]] = E.scores(m[2], m[3], m[4])
             s.preview()
         elif k == "done":
             d = m[1]
-            s.out_video, s.out_folder, s.out_shorts = d["video"], d["folder"], d.get("shorts_dir")
+            s.out_video, s.out_folder, s.out_shorts, s.out_report = d["video"], d["folder"], d.get("shorts_dir"), d.get("report")
             s.shorts_btn.config(state="normal" if s.out_shorts else "disabled")
             s.res_lbl.config(text=f"✓ Rough cut ready: {E.mmss(d['kept'])} from {E.mmss(d['src'])} of footage"
                                   + (f" + {d['shorts']} Shorts" if d.get("shorts") else ""))
@@ -784,8 +793,8 @@ class App:
             if not m[1]:
                 s.v["speech"].set(False)
                 s.speech_cb.config(state="disabled", text="Read speech (not in this build)")
-                s.speech_help.config(text="This is the lite build. Download the speech build from GitHub Actions to "
-                                          "find jokes and reactions from what you say.")
+                s.speech_help.config(text="This is the lite build, which cannot read speech, so quiet dialogue and interactions "
+                                          "may be cut. Download the speech build from GitHub Actions to protect them.")
         elif k == "tools":
             if m[1] == "ready":
                 s.tools.pack_forget()
