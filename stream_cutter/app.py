@@ -36,7 +36,7 @@ class App:
         s.out_video = s.out_folder = None
         s.stage_state = ["wait"] * len(STAGES)
         s.v = dict(manual=tk.BooleanVar(value=False), balance=tk.DoubleVar(value=0.5), select=tk.DoubleVar(value=0.35),
-                   breathe=tk.DoubleVar(value=3), tighten=tk.StringVar(value="Light"), maxmin=tk.IntVar(value=0),
+                   breathe=tk.DoubleVar(value=3), tighten=tk.StringVar(value="Tight"), maxmin=tk.IntVar(value=0),
                    hook=tk.BooleanVar(value=True), normalize=tk.BooleanVar(value=True),
                    visual=tk.BooleanVar(value=True), speech=tk.BooleanVar(value=True),
                    speech_acc=tk.StringVar(value="Balanced"), ai=tk.StringVar(value="Local AI (free)"),
@@ -383,7 +383,7 @@ class App:
             "balance": (bword, "Left cuts on your voice (yells, laughs). Right cuts on the screen (explosions, "
                                "glitches, chaos). Middle takes either." if vis else
                         "Video scan is off, so only audio is used."),
-            "select": (pword, "Higher cuts more of the quieter material, lower keeps more of the story. " + now),
+            "select": (pword, "Higher keeps less. A finished YouTube video usually keeps a quarter of the stream or less. " + now),
             "breathe": (f"{round(br)} s before · {max(1, round(br * .7))} s after",
                         "Setup kept before each moment and aftermath after it. Smaller is snappier."),
         }
@@ -451,7 +451,8 @@ class App:
     def cfg_now(s):
         v = s.v
         return dict(manual=v["manual"].get(), balance=round(v["balance"].get(), 2), select=v["select"].get(),
-                    breathe=v["breathe"].get(), tighten=E.TIGHT.index(v["tighten"].get()),
+                    breathe=v["breathe"].get(),
+                    tighten=E.TIGHT.index(v["tighten"].get()) if v["manual"].get() else 2,          # automatic = tightest
                     max_min=int(v["maxmin"].get()), hook=v["hook"].get(), normalize=v["normalize"].get(),
                     visual=v["visual"].get(), speech=v["speech"].get(),
                     speech_model=E.SPEECH_MODELS[v["speech_acc"].get()], ai=AI_MODES[v["ai"].get()],
@@ -485,13 +486,17 @@ class App:
         if not s.view:
             s.kept = None
         else:
-            if c["hook"] and sum(len(x) for _, x in s.view) >= 3:
-                best = max(peaks)
-                s.hook = (best[2], best[1])
-                s.kept += 10.0
+            order = [f for f in s.files if f in plans]
+            if c["hook"] or c["shorts"]:
+                cands = E.shorts_candidates(plans, order, {})
+                if c["hook"] and sum(len(x) for _, x in s.view) >= 3:
+                    cuts = [(f, b, e, "") for f, (_, spans) in zip(order, s.view) for b, e, _ in spans]
+                    clip, _early = E.choose_hook(cands, plans, {f: (len(plans[f][0].a) * E.WIN, 15) for f in order}, cuts)
+                    if clip:
+                        s.hook = (order.index(clip[0]), clip[1])
+                        s.kept += clip[2] - clip[1]
             if c["shorts"]:
-                order = [f for f in s.files if f in plans]
-                chosen = E.select_shorts(E.shorts_candidates(plans, order, {}))
+                chosen = E.select_shorts(cands)
                 s.shorts = [(order.index(x["f"]), x["s"], x["e"], x["kind"]) for x in chosen]
                 s.notes.append(f"Shorts: {len(chosen)} picked ({', '.join(sorted({x['kind'] for x in chosen})) or 'none found'})")
         s.update_help()
@@ -618,9 +623,9 @@ class App:
     def setup_tools(s):
         try:
             import faster_whisper  # noqa: F401  (is speech reading part of this build?)
-            s.q.put(("speech", True))
-        except Exception:
-            s.q.put(("speech", False))
+            s.q.put(("speech", True, ""))
+        except Exception as e:
+            s.q.put(("speech", False, f"{type(e).__name__}: {e}"))
         s.q.put(("localai", E.find_local_ai(start=False)))
         try:
             if not E.ffmpeg_ready():
@@ -791,10 +796,14 @@ class App:
                                 "No model installed yet; it can download a small one for you."))
         elif k == "speech":
             if not m[1]:
+                missing = "No module named" in m[2] and "faster_whisper" in m[2]
                 s.v["speech"].set(False)
-                s.speech_cb.config(state="disabled", text="Read speech (not in this build)")
-                s.speech_help.config(text="This is the lite build, which cannot read speech, so quiet dialogue and interactions "
-                                          "may be cut. Download the speech build from GitHub Actions to protect them.")
+                s.speech_cb.config(state="disabled", text="Read speech (unavailable)")
+                s.speech_help.config(text=(
+                    "This build does not include speech reading, so quiet dialogue and interactions may be cut. "
+                    "Download the build named StreamCutter-speech from GitHub Actions (not -lite)." if missing else
+                    f"Speech reading is in this build but failed to load ({m[2][:150]}). Send this message to get it fixed. "
+                    "Until then quiet dialogue and interactions may be cut."))
         elif k == "tools":
             if m[1] == "ready":
                 s.tools.pack_forget()

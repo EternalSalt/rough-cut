@@ -455,9 +455,8 @@ SCHEMA = {"type": "object", "properties": {
 SHORTS_SCHEMA = {"type": "object", "properties": {"shorts": {"type": "array", "items": {"type": "object", "properties": {
     "id": {"type": "integer"}, "score": {"type": "number"}, "type": {"type": "string"}, "hook": {"type": "string"},
     "title": {"type": "string"}}, "required": ["id", "score", "type", "hook", "title"]}}}, "required": ["shorts"]}
-SCENES_SCHEMA = {"type": "object", "properties": {"scenes": {"type": "array", "items": {"type": "object", "properties": {
-    "id": {"type": "integer"}, "score": {"type": "number"}, "title": {"type": "string"}},
-    "required": ["id", "score", "title"]}}}, "required": ["scenes"]}
+PICK_SCHEMA = {"type": "object", "properties": {"keep": {"type": "array", "items": {"type": "object", "properties": {
+    "id": {"type": "integer"}, "title": {"type": "string"}}, "required": ["id", "title"]}}}, "required": ["keep"]}
 STORY_SCHEMA = {"type": "object", "properties": {"restore": {"type": "array", "items": {"type": "integer"}},
                                                  "context": {"type": "string"}}, "required": ["restore", "context"]}
 
@@ -947,7 +946,7 @@ def shorts_candidates(plans, order, info, per_file=10):
             loc = (0.5 * min(1, max(0, peak / 8)) + 0.3 * min(1, max(0, surprise / 8)) +
                    {"funny": 0.2, "unexpected": 0.18, "action": 0.15}[kind] - (0 if standalone else 0.15))
             out.append(dict(f=f, s=s, e=e, t=t, peak=peak, surprise=surprise, kind=kind, standalone=standalone,
-                            loc=loc, weak=peak < 1.8, text=_text(sc.tr, s, e, 350), why=" + ".join(
+                            loc=loc, w=w, weak=peak < 1.8, text=_text(sc.tr, s, e, 350), why=" + ".join(
                                 n_ for n_, v in zip(("audio", "visual", "speech"), at) if v >= 1.5) or "audio",
                             where=f"{Path(f).name} @ {mmss(s)}", hook="", title=""))
     for i, c in enumerate(out, 1):
@@ -1062,21 +1061,35 @@ def render_short(src, s, e, out, layout, enc, hook_text="", font=None, sw=SW, sh
     Path(out).with_suffix(".hook.txt").unlink(missing_ok=True)
 
 
-def choose_hook(scands, hook_at, plans, info, cap=12.0):
-    """The cold open: a premise-first window (never longer than `cap`) around the best standalone moment."""
-    if hook_at:
-        f, t = hook_at
-    else:
-        pool = [c for c in scands if c["standalone"]] or scands
-        if not pool:
-            return None
-        best = max(pool, key=lambda c: c.get("final", c["loc"]))
-        f, t = best["f"], best["t"]
-    sc, pl = plans[f]
-    s, e = moment_window(sc, pl["w"], t, cap)
+def output_offset(cuts, f, t_):
+    """Where, in the finished video, a moment of the source plays (None if it was cut out)."""
+    pos = 0.0
+    for cf, s, e, _ in cuts:
+        if cf == f and s <= t_ <= e:
+            return pos + (t_ - s)
+        pos += e - s
+    return None
+
+
+def choose_hook(scands, plans, info, cuts, cap=12.0):
+    """The cold open: a premise-first window around the best standalone moment that plays LATE in the finished
+    video, so it is not the same footage as the opening minutes. Returns (clip or None, earliest allowed offset)."""
+    total = sum(e - s for _, s, e, _ in cuts)
+    early = min(480.0, 0.4 * total)
+    pool = []
+    for c in scands:
+        off = output_offset(cuts, c["f"], c["t"])
+        if off is not None and off >= early:
+            pool.append(c)
+    pool = [c for c in pool if c["standalone"]] or pool
+    if not pool:
+        return None, early
+    best = max(pool, key=lambda c: c.get("final", c["loc"]))
+    sc, pl = plans[best["f"]]
+    s, e = moment_window(sc, best["w"], best["t"], cap)
     if e - s < 5:
-        e = min(info[f][0], s + 5)
-    return (f, s, e, "")
+        e = min(info.get(best["f"], (e + 5, 0))[0], s + 5)
+    return (best["f"], s, e, ""), early
 
 
 # ---------- scene editor: keep the stream, remove only what is dead or dull ----------
@@ -1086,6 +1099,7 @@ MAX_SKIP = 300.0      # never skip more than this much real content in a row, or
 KEEP_AT = 0.25        # a scene scoring at least this is kept
 SURE_AT = 0.65        # a scene scoring at least this is always kept, whatever an AI says
 RATE_FROM = 0.12      # scenes below this are obviously not worth an AI's time
+FLOOR = 0.20          # the automatic edit never keeps a scene scoring below this
 EDIT_CEIL, EDIT_MAX_SEC = 0.75, 5400    # only a sanity limit: length is meant to follow the content
 
 
@@ -1185,7 +1199,8 @@ def make_scenes(sc, w, f="", first_id=1):
                       motion=float(np.clip((np.median(lv[a:b]) - mlo) / max(mhi - mlo, 1e-6), 0, 1)) if lv is not None else 0.5,
                       dead=1.0 - float(act[a:b].mean()),
                       kind="avs"[int(np.argmax(means))] if max(means) > 0 else ("s" if (words or 0) > 0.6 * dur else "a"),
-                      text=_text(sc.tr, a * WIN, b * WIN, 220), ai=None, title="", keep=False, bridge=False)
+                      text=_text(sc.tr, a * WIN, b * WIN, 220), vid=lv is not None, pick=None, rank=None, title="",
+                      keep=False, bridge=False, attach=False)
             sn["heur"] = sn["value"] = _scene_value(sn)
             scenes.append(sn)
             sid += 1
@@ -1193,7 +1208,7 @@ def make_scenes(sc, w, f="", first_id=1):
 
 
 def bridge(scenes):
-    """Never skip more than MAX_SKIP seconds of real content in a row: restore the best skipped scene instead."""
+    """Never skip more than MAX_SKIP seconds of real gameplay in a row: put the best skipped gameplay scene back."""
     for _ in range(60):
         stretches, cur, seen_keep = [], [], False
         for sn in scenes:
@@ -1204,50 +1219,103 @@ def bridge(scenes):
             else:
                 cur.append(sn)
         worst = next((st for st in stretches if sum(x["dur"] * (1 - x["dead"]) for x in st) > MAX_SKIP), None)
-        best = max(worst, key=lambda x: x["value"]) if worst else None
-        if best is None or best["value"] < RATE_FROM:
+        cands = [x for x in (worst or []) if x["value"] >= RATE_FROM and (x["motion"] >= 0.25 or not x["vid"])]
+        if not cands:
             break
+        best = max(cands, key=lambda x: x["value"])
         best["keep"] = best["bridge"] = True
 
 
-def decide(scenes, cfg, total):
-    """Choose which scenes stay. A scene an AI has rated follows the AI (unless it is clearly great); otherwise the
-    score decides. Then keep the length sensible and make sure the viewer never loses the thread."""
-    tau = KEEP_AT + ((cfg["select"] - 0.35) * 0.5 if cfg.get("manual") else 0.0)     # 'How picky' moves the bar
-    for sn in scenes:
-        if sn["ai"] is not None and sn["heur"] < SURE_AT:
-            sn["value"] = 0.4 * sn["heur"] + 0.6 * sn["ai"] / 10
-            sn["keep"] = sn["ai"] >= 5.5
-        else:
-            sn["value"] = sn["heur"]
-            sn["keep"] = sn["heur"] >= tau
-        sn["keep"] = sn["keep"] and sn["dead"] < 0.8
-        sn["bridge"] = False
-    cap = (cfg["max_min"] * 60) or min(EDIT_CEIL * total, EDIT_MAX_SEC)
-    kept = sorted((s for s in scenes if s["keep"]), key=lambda s: s["value"])
-    used = sum(s["dur"] for s in kept)
-    for sn in kept:                                          # over the limit: lose the weakest first
-        if used <= cap:
-            break
-        sn["keep"], used = False, used - sn["dur"]
-    notes = []
+def engagement_ratio(scenes, cfg):
+    """How much of the (non-dead) footage a finished YouTube video keeps. Tight, because viewers leave at the first
+    boring moment. Richer footage keeps a little more. In manual mode 'How picky' sets it."""
+    if cfg.get("manual"):
+        return float(np.clip(0.35 - 0.25 * cfg["select"], 0.08, 0.40))
+    active = sum(s["dur"] * (1 - s["dead"]) for s in scenes) or 1.0
+    strong = sum(s["dur"] for s in scenes if s["heur"] >= 0.45) / active
+    return float(np.clip(0.14 + 0.30 * strong, 0.14, 0.30))
+
+
+def _budget(scenes, cfg):
     active = sum(s["dur"] * (1 - s["dead"]) for s in scenes)
+    ratio = engagement_ratio(scenes, cfg)
+    return min(ratio * active, (cfg["max_min"] * 60) or EDIT_MAX_SEC), ratio
+
+
+def balance_density(scenes, ratio, window=600.0):
+    """Even pacing: no ten-minute stretch may keep much more than the target share of the footage (a slow first half
+    that speeds up later). The weakest scenes in an overstuffed stretch go."""
+    cap = 1.3 * ratio
+    wins, dropped = {}, 0
+    for sn in scenes:
+        wins.setdefault((sn["f"], int(sn["s"] // window)), []).append(sn)
+    for sns in wins.values():
+        act = sum(s["dur"] * (1 - s["dead"]) for s in sns)
+        kept = sum(s["dur"] for s in sns if s["keep"])
+        for sn in sorted((s for s in sns if s["keep"] and not s["attach"] and s["heur"] < SURE_AT), key=lambda s: s["value"]):
+            if act < 120 or kept <= cap * act:
+                break
+            sn["keep"], kept, dropped = False, kept - sn["dur"], dropped + 1
+    return dropped
+
+
+def attach_payoffs(scenes):
+    """A short scene that follows a kept scene directly is usually the reaction to what just happened. It goes with it:
+    a joke without its punchline, or a fight without the aftermath, is not a finished moment."""
+    n = 0
+    for prev, sn in zip(scenes, scenes[1:]):
+        if (prev["keep"] and not prev["attach"] and not sn["keep"] and prev["f"] == sn["f"] and prev["b"] == sn["a"]
+                and sn["dur"] <= 45 and sn["dead"] < 0.5 and (sn["react"] >= 2.0 or sn["heur"] >= 0.2)):
+            sn["keep"] = sn["attach"] = True
+            n += 1
+    return n
+
+
+def _finish(scenes, budget, ratio):
+    """Shared by the automatic edit and the AI edit: never come up empty, keep the pace even, never lose the thread."""
+    notes = []
     have = sum(s["dur"] for s in scenes if s["keep"])
-    if active and have < 0.2 * active:                       # nothing stood out: keep the best quarter, never nothing
-        for sn in sorted((s for s in scenes if not s["keep"] and s["dead"] < 0.5), key=lambda s: -s["value"]):
-            if have >= min(0.25 * active, cap):
+    if have < 0.6 * budget:                                  # nothing stood out: keep the best of what is there
+        for sn in sorted((s for s in scenes if not s["keep"] and s["dead"] < 0.5), key=lambda s: -s["heur"]):
+            if have >= 0.6 * budget:
                 break
             sn["keep"], have = True, have + sn["dur"]
-        notes.append("Nothing stood out strongly, so it kept the most interesting quarter of what happened")
+        notes.append("Not much stood out, so it kept the most interesting scenes rather than nothing")
+    attach_payoffs(scenes)
+    n = balance_density(scenes, ratio)
+    if n:
+        notes.append(f"Evened out the pacing ({n} scene(s) dropped from overstuffed stretches)")
     bridge(scenes)
     return notes
 
 
+def decide(scenes, cfg, total):
+    """The automatic edit (no AI): the strongest scenes, up to a YouTube-sized share of the footage."""
+    budget, ratio = _budget(scenes, cfg)
+    for sn in scenes:
+        sn["keep"], sn["bridge"], sn["attach"], sn["value"] = False, False, False, sn["heur"]
+    used = 0.0
+    for sn in sorted(scenes, key=lambda s: -s["heur"]):
+        if sn["dead"] >= 0.8 or sn["heur"] < FLOOR:
+            continue
+        if sn["heur"] >= SURE_AT or used < budget:
+            sn["keep"], used = True, used + sn["dur"]
+    return _finish(scenes, budget, ratio)
+
+
 def scene_pieces(sc, scenes, cfg, dur):
-    """Kept scenes -> cut spans (start, end, title, scene id): edges on whole phrases, silent+static stretches
-    inside a scene trimmed. Also returns warnings for edges that still start or end mid-thought."""
+    """Kept scenes -> cut spans (start, end, title, scene id): edges on whole phrases; dead stretches (and, on Tight,
+    silent lulls with nothing happening) trimmed from inside a scene. Also returns warnings for edges that still
+    start or end mid-thought."""
     act = activity(sc)
-    minrun = {1: 6, 2: 4}.get(cfg.get("tighten", 1), 0)
+    tight = cfg.get("tighten", 1)
+    minrun = {1: 6, 2: 4}.get(tight, 0)
+    lull = None
+    if tight >= 2 and sc.s is not None and sc.vraw is not None:     # silent, calm, no talking: dead air a viewer skips
+        n = len(sc.a)
+        lv = np.log1p(sc.vraw[:n])
+        mot = np.clip((lv - np.percentile(lv, 25)) / max(np.percentile(lv, 90) - np.percentile(lv, 25), 1e-6), 0, 1)
+        lull = (sc.s <= -98) & (sc.a < 1.0) & (mot < 0.45)
     keep = [sn for sn in scenes if sn["keep"]]
     spans, warn = [], {}
     for k, sn in enumerate(keep):
@@ -1259,11 +1327,18 @@ def scene_pieces(sc, scenes, cfg, dur):
             for a, b in _runs(~act[sn["a"]: sn["b"]]):
                 if b - a >= minrun:
                     cuts_.append(((sn["a"] + a) * WIN + 0.3, (sn["a"] + b) * WIN - 0.3))
+        if lull is not None:
+            for a, b in _runs(lull[sn["a"]: sn["b"]]):
+                if b - a >= 8:
+                    cuts_.append(((sn["a"] + a) * WIN + 0.5, (sn["a"] + b) * WIN - 0.5))
+        cuts_.sort()
         pos = s
         for c0, c1 in cuts_ + [(e, e)]:
-            if c0 - pos >= 1.0:
+            if c1 <= pos:
+                continue
+            if c0 - pos >= 3.0:
                 spans.append([pos, c0, sn["title"], sn["id"]])
-            pos = c1
+            pos = max(pos, c1)
     pieces, prev_end = [], 0.0
     for s, e, title, sid in spans:
         fl = []
@@ -1272,7 +1347,7 @@ def scene_pieces(sc, scenes, cfg, dur):
         s = max(s, prev_end)
         if pieces and s - prev_end <= 1.0:
             s = prev_end                                     # a tiny gap is not worth a cut
-        if e - s < 1.0:
+        if e - s < 3.0:                                      # a clip this short is a jarring flash, not an edit
             continue
         pieces.append((s, e, title or (quick_title(sc.tr, s, e) if e - s >= 20 else ""), sid))
         if fl:
@@ -1282,20 +1357,37 @@ def scene_pieces(sc, scenes, cfg, dur):
 
 
 def ai_edit(scenes, cfg, total, ai, progress=lambda frac, label: None):
-    """The AI director's pass over the scenes: rate them in batches, decide again with its opinion, then read the
-    kept story as a whole and put back whatever it needs. Returns (scenes restored, one-line context for a new viewer)."""
-    todo = [sn for sn in scenes if sn["heur"] >= RATE_FROM]
-    for i in range(0, len(todo), 40):
-        batch = todo[i: i + 40]
-        rated = rate_scenes(batch, ai, lambda x, i=i, n=len(batch): progress((i + x * n) / max(1, len(todo)) * 0.8,
-                                                                            "AI director is rating scenes"))
+    """The AI director's edit. It ranks, batch by batch, the scenes worth keeping; this code enforces the same keep
+    budget on every batch (so strictness cannot drift and the pace stays even), then the AI reads the kept story as a
+    whole and puts back only what a later scene truly needs. Returns (scenes restored, context line for a new viewer)."""
+    budget, ratio = _budget(scenes, cfg)
+    for sn in scenes:
+        sn["pick"], sn["rank"], sn["title"] = None, None, ""
+    todo = [sn for sn in scenes if sn["heur"] >= RATE_FROM and sn["dead"] < 0.8]
+    for i in range(0, len(todo), 30):
+        batch = todo[i: i + 30]
+        got = pick_scenes(batch, ai, ratio, lambda x, i=i, n=len(batch): progress((i + x * n) / max(1, len(todo)) * 0.8,
+                                                                                 "AI director is picking scenes"))
+        ids = {sn["id"]: sn for sn in batch}
+        room = ratio * sum(sn["dur"] * (1 - sn["dead"]) for sn in batch)
+        used = sum(sn["dur"] for sn in batch if sn["heur"] >= SURE_AT)
         for sn in batch:
-            if sn["id"] in rated:
-                sn["ai"], sn["title"] = rated[sn["id"]]
-    decide(scenes, cfg, total)
-    ids, context = review_story(scenes, ai, lambda x: progress(0.8 + 0.2 * x, "AI director is checking the story"))
+            sn["pick"] = False
+        for r, (k, title) in enumerate((k, t_) for k, t_ in got if k in ids):
+            sn = ids[k]
+            sn["rank"], sn["title"] = r, title
+            if sn["heur"] >= SURE_AT:
+                sn["pick"] = True
+            elif used < room:                                # out of room: the model's weaker choices go
+                sn["pick"], used = True, used + sn["dur"]
+    for sn in scenes:
+        sn["keep"] = bool(sn["pick"]) or (sn["heur"] >= SURE_AT and sn["dead"] < 0.8)
+        sn["bridge"], sn["attach"] = False, False
+        sn["value"] = (0.4 * sn["heur"] + 0.6 * (1 - sn["rank"] / 30)) if sn["pick"] else 0.4 * sn["heur"]
+    _finish(scenes, budget, ratio)
+    ids_, context = review_story(scenes, ai, lambda x: progress(0.8 + 0.2 * x, "AI director is checking the story"))
     byid, restored = {sn["id"]: sn for sn in scenes}, 0
-    for k in ids:
+    for k in ids_:
         if k in byid and not byid[k]["keep"]:
             byid[k]["keep"] = byid[k]["bridge"] = True
             restored += 1
@@ -1312,7 +1404,7 @@ def scene_edit(sc, w, cfg, dur, f="", first_id=1):
     kept = sum(e - s for s, e, _, _ in pieces)
     notes = [f"{len(scenes)} scenes: {sum(1 for s in scenes if s['keep'])} kept, "
              f"{sum(1 for s in scenes if not s['keep'])} cut",
-             f"Keeps {mmss(kept)} of {mmss(dur)} ({kept / max(dur, 1) * 100:.0f}%), decided by how much worth keeping there is"]
+             f"Keeps {mmss(kept)} of {mmss(dur)} ({kept / max(dur, 1) * 100:.0f}%): a tight, YouTube-style edit"]
     nb = sum(1 for s in scenes if s["bridge"])
     if nb:
         notes.append(f"Restored {nb} scene(s) so no big stretch of gameplay disappears")
@@ -1321,29 +1413,44 @@ def scene_edit(sc, w, cfg, dur, f="", first_id=1):
                 spans=[(s, e, by_id[sid]["kind"]) for s, e, _, sid in pieces])
 
 
-def rate_scenes(batch, ai, on_progress=lambda x: None):
-    """AI opinion on scenes: {id: (score 0-10, chapter title)}."""
-    why = lambda c: ("talking/dialogue" if c["kind"] == "s" else "action on screen" if c["kind"] == "v" else "loud audio")
-    lines = [f'[{c["id"]}] {mmss(c["s"])}, {c["dur"]:.0f}s, mostly {why(c)}\n    "{c["text"] or "(no speech)"}"' for c in batch]
-    prompt = ("You edit a YouTube gaming channel and are cutting one long stream into one video. Below are scenes from "
-              "the stream, in order. Judge each scene as a viewer who has not seen the stream would. KEEP: dialogue "
-              "(including game characters talking), story progress and objectives, interactions with characters or the "
-              "world, reactions, funny or surprising moments, skillful play, and any setup a later scene depends on. "
-              "DROP: dead time, menus and loading, repeated failed attempts (keep the best one), idle chatter with "
-              "nothing happening, and gameplay where nothing of interest occurs. Do not judge by loudness: quiet "
-              "dialogue and interactions are often essential. Transcripts mix the streamer and the game and may be "
-              "wrong.\n\n" + "\n".join(lines) +
-              '\n\nReply with ONLY JSON like {"scenes":[{"id":1,"score":7,"title":"Three to six word title"}]}. Score '
-              "each scene 0 to 10 (6 or more means keep) and include every id.")
-    j = _json_of(ai.text(prompt, len(batch), SCENES_SCHEMA, on_progress))
+def _tags(sn):
+    """What the scene looked and sounded like, in words, so the AI can tell gameplay from a menu or idle chatter."""
+    bits = []
+    if sn["vid"]:
+        bits.append("busy motion on screen" if sn["motion"] >= 0.6 else "moderate motion" if sn["motion"] >= 0.3 else
+                    "little motion on screen" if sn["motion"] >= 0.1 else "static screen")
+    bits.append("loud" if sn["loud"] >= 0.66 else "normal volume" if sn["loud"] >= 0.33 else "quiet")
+    bits.append("no talking" if not sn["words"] else "constant talking" if sn["words"] > sn["dur"] else "some talking")
+    return ", ".join(bits)
+
+
+def pick_scenes(batch, ai, ratio, on_progress=lambda x: None):
+    """The AI's ranked picks for a batch: [(scene id, chapter title)], best first."""
+    lines = [f'[{c["id"]}] {mmss(c["s"])}, {c["dur"]:.0f}s, {_tags(c)}\n    "{c["text"] or "(no speech)"}"' for c in batch]
+    prompt = ("You are the editor of a successful YouTube gaming channel. You are turning a long stream into ONE FINISHED "
+              "VIDEO that viewers watch to the end with no further editing. Viewers leave at the first boring moment, so "
+              f"be ruthless: a finished video keeps only about {ratio * 100:.0f}% of the stream.\n\n"
+              "KEEP a scene only if real gameplay or a story moment is on screen AND it is entertaining or essential: funny "
+              "or surprising moments, great reactions, skillful or tense play, clear progress toward a goal, and a short "
+              "setup that a later payoff needs. CUT everything else: dead air, quiet walking or waiting, menus, inventory, "
+              "maps, loading, desktop or other screens, the streamer reading chat or chatting about unrelated things, "
+              "repeated attempts (keep only the best or funniest one), slow explanations, and anything that would make "
+              "a viewer reach for the skip button.\n\n"
+              "Each scene says what the screen was doing, how loud it was and how much was said (the transcript mixes the "
+              "streamer and the game and may be wrong). A scene with a static or low-motion screen where the streamer "
+              "talks is usually a menu, map or chatter: cut it unless it is a story cutscene or something funny is "
+              "said.\n\n" + "\n".join(lines) +
+              '\n\nReply with ONLY JSON like {"keep":[{"id":12,"title":"Three to six word title"}]}. List only the '
+              "scenes worth keeping, best first. Keep fewer rather than more.")
+    j = _json_of(ai.text(prompt, len(batch), PICK_SCHEMA, on_progress))
     try:
-        return {int(m["id"]): (float(m["score"]), str(m.get("title", "")).strip()) for m in j["scenes"]}
+        return [(int(m["id"]), str(m.get("title", "")).strip()) for m in j["keep"]]
     except (KeyError, TypeError, ValueError):
         raise RuntimeError("its reply was not in the expected format")
 
 
 def review_story(scenes, ai, on_progress=lambda x: None):
-    """AI check that the kept scenes still tell a story. Returns (ids of skipped scenes to restore, context line)."""
+    """AI check that the kept scenes still make sense. Returns (ids of skipped scenes to restore, context line)."""
     lines, skipped, seen = [], [], False
     for sn in scenes:
         if sn["keep"]:
@@ -1355,14 +1462,14 @@ def review_story(scenes, ai, on_progress=lambda x: None):
             skipped, seen = [], True
         else:
             skipped.append(sn)
-    cap = max(1, int(0.2 * sum(1 for s in scenes if s["keep"])))
-    prompt = ("You are checking a cut of a gaming stream for story continuity. A viewer who has not seen the stream "
-              "will watch only the kept scenes (the lines that start with a scene id). Skipped stretches are shown in "
-              "parentheses with the scenes inside them. Decide whether the video still makes sense: nothing needed to "
-              "understand a later scene (a goal, a setup, a conversation, a cause) may be skipped, and no large part of "
-              "the gameplay may vanish.\n\n" + "\n".join(lines) +
+    cap = max(1, int(0.1 * sum(1 for s in scenes if s["keep"])))
+    prompt = ("You are checking a TIGHT YouTube edit of a gaming stream for continuity. A viewer who has not seen the "
+              "stream will watch only the kept scenes (the lines that start with a scene id). Skipped stretches are shown "
+              "in parentheses with the scenes inside them. The video is meant to be short and fast, so restore a skipped "
+              "scene ONLY if a later kept scene would be confusing without it (a goal, a setup, a cause) and it shows "
+              "gameplay or a story beat.\n\n" + "\n".join(lines) +
               f'\n\nReply with ONLY JSON like {{"restore":[3,7],"context":"One sentence"}}. restore lists the ids of '
-              f"skipped scenes that should be put back (at most {cap}, or an empty list if the cut is fine). context is "
+              f"skipped scenes that must be put back (at most {cap}; an empty list is the normal, good answer). context is "
               "one sentence of at most 20 words telling a viewer who missed earlier parts what is going on.")
     j = _json_of(ai.text(prompt, 1, STORY_SCHEMA, on_progress))
     try:
@@ -1412,12 +1519,12 @@ def report_text(proj, cfg, files, info, plans, scenes, scands, chosen, notes):
                  f"{tuple(round(x, 2) for x in pl['w'])} | speech covers {'-' if sc.talk is None else format(sc.talk * 100, '.0f') + '%'}")
     kept = [s for s in scenes if s["keep"]]
     L += ["", f"{len(scenes)} scenes, {len(kept)} kept ({mmss(sum(s['dur'] for s in kept))} of {mmss(sum(s['dur'] for s in scenes))} of scene time)",
-          "Legend: KEEP, cut, or RESTORED (put back so no big stretch of gameplay disappears or because the story needed it)", "",
-          f"{'id':>3}  {'time':>14} {'len':>5}  {'decision':8} {'score':>5} {'AI':>4}  what is in it"]
+          "Legend: KEEP, cut, RESTORED (put back so no big stretch of gameplay disappears or the story makes sense), WITH PREV (the reaction that follows a kept moment)", "",
+          f"{'id':>3}  {'time':>14} {'len':>5}  {'decision':9} {'score':>5} {'AI':>4}  what is in it"]
     for s in scenes:
         L.append(f"{s['id']:>3}  {mmss(s['s']):>6}-{mmss(s['e']):<7} {s['dur']:4.0f}s  "
-                 f"{'RESTORED' if s['bridge'] else 'KEEP' if s['keep'] else 'cut':8} {s['value']:5.2f} "
-                 f"{'-' if s['ai'] is None else format(s['ai'], '.0f'):>4}  {s['title'] + ' | ' if s['title'] else ''}{s['text'][:90]}")
+                 f"{'RESTORED' if s['bridge'] else 'WITH PREV' if s['attach'] else 'KEEP' if s['keep'] else 'cut':9} {s['value']:5.2f} "
+                 f"{'-' if s['pick'] is None else ('#' + str(s['rank'] + 1)) if s['pick'] else 'no':>4}  {s['title'] + ' | ' if s['title'] else ''}{s['text'][:90]}")
     L += ["", f"Short candidates found: {len(scands)}; chosen: {len(chosen)}"]
     if cfg.get("shorts") and len(chosen) < 3:
         L.append("  Fewer than 3 Shorts: " + ("no moment stood out from the rest of the footage even after relaxing the bar."
@@ -1594,14 +1701,15 @@ def build(proj, files, cfg, emit, cancel):
             try:
                 emit(("sub", None, f"AI director ({ai.label}) is reading the scenes…"))
                 restored, ctx = ai_edit(scenes, cfg, total, ai, lambda fr, label: stepcb(0.3, 0.8, label)(fr))
-                run_notes.append(f"AI director ({ai.label}) reviewed {sum(1 for s in scenes if s['ai'] is not None)} scenes"
+                run_notes.append(f"AI director ({ai.label}) picked {sum(1 for s in scenes if s['pick'])} of "
+                                 f"{sum(1 for s in scenes if s['pick'] is not None)} scenes"
                                  + (f" and restored {restored} to keep the story whole" if restored else ""))
                 context_line = context_line or ctx
             except Cancelled:
                 raise
             except Exception as ex:
                 for sn in scenes:
-                    sn["ai"], sn["title"] = None, ""
+                    sn["pick"], sn["rank"], sn["title"] = None, None, ""
                 decide(scenes, cfg, total)                                   # back to the automatic edit, consistently
                 run_notes.append(f"AI director skipped: {ex}. Used the automatic edit instead")
             if cfg.get("shorts") and scands:
@@ -1628,7 +1736,13 @@ def build(proj, files, cfg, emit, cancel):
         nb = sum(1 for s in scenes if s["bridge"])
         run_notes.append(f"{len(scenes)} scenes: kept {sum(1 for s in scenes if s['keep'])}, cut {sum(1 for s in scenes if not s['keep'])}"
                          + (f" ({nb} restored so nothing big goes missing)" if nb else ""))
-        hook_clip = choose_hook(scands, None, plans, info) if (cfg["hook"] and len(cuts) >= 3 and plans) else None
+        hook_clip, early = choose_hook(scands, plans, info, cuts) if (cfg["hook"] and len(cuts) >= 3 and plans) else (None, 0)
+        if hook_clip:
+            run_notes.append(f"Cold open is from {mmss(output_offset(cuts, hook_clip[0], (hook_clip[1] + hook_clip[2]) / 2) or 0)} "
+                             f"into the video, so you do not watch the same footage twice early on")
+        elif cfg["hook"] and len(cuts) >= 3:
+            run_notes.append("No strong moment from the later part of the video was found for a cold open, so it skipped "
+                             "one rather than repeat the opening")
         font = find_font()
         can_text = bool(font) and _drawtext_ok()
         front, part = [], int(cfg.get("part") or 0)
